@@ -183,7 +183,7 @@ Record MedianAggregationPhysicalFunction::lower(
 
         /// Iterating in two nested loops over all the records in the paged vector to get the median.
         /// We pick a candidate and then count for each item, if the candidate is smaller and also if the candidate is less than the item.
-        const nautilus::val<int64_t> medianPos1 = (numberOfEntries - 1) / 2;
+        /*const nautilus::val<int64_t> medianPos1 = (numberOfEntries - 1) / 2;
         const nautilus::val<int64_t> medianPos2 = numberOfEntries / 2;
         nautilus::val<uint64_t> medianItemPos1 = 0;
         nautilus::val<uint64_t> medianItemPos2 = 0;
@@ -246,7 +246,33 @@ Record MedianAggregationPhysicalFunction::lower(
             const VarVal two = nautilus::val<uint64_t>{2};
             medianValue
                 = (medianValue1.castToType(resultType.type) + medianValue2.castToType(resultType.type)) / two.castToType(resultType.type);
+        }*/
+        nautilus::val<uint64_t> bestCount = 0;
+        nautilus::val<uint64_t> bestPosition = 0;
+        nautilus::val<uint64_t> candidatePosition = 0;
+        
+        //mode implementation
+        for (auto candidateIt = pagedVectorRef.begin(); candidateIt != pagedVectorEnd; ++candidateIt)
+        {
+            nautilus::val<uint64_t> countEqual = 0;
+            const auto candidateRecord = *candidateIt;
+            const auto candidateValue = inputFunction.execute(candidateRecord, pipelineMemoryProvider.arena);
+
+            
+            for (const auto& itemRecord : pagedVectorRef){
+                const auto itemValue = inputFunction.execute(itemRecord, pipelineMemoryProvider.arena);
+                if(itemValue == candidateValue){
+                    countEqual++;
+                }
+            }
+
+            if (countEqual > bestCount){
+                    bestCount = countEqual;
+                    bestPosition = candidatePosition;
+            }
+            candidatePosition++;
         }
+        medianValue = bestPosition.castToType(resultType.type);
     }
 
 
