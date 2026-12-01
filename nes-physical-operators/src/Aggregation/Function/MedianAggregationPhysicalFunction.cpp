@@ -183,20 +183,21 @@ Record MedianAggregationPhysicalFunction::lower(
 
         /// Iterating in two nested loops over all the records in the paged vector to get the median.
         /// We pick a candidate and then count for each item, if the candidate is smaller and also if the candidate is less than the item.
-        /*const nautilus::val<int64_t> medianPos1 = (numberOfEntries - 1) / 2;
+/*const nautilus::val<int64_t> medianPos1 = (numberOfEntries - 1) / 2;
         const nautilus::val<int64_t> medianPos2 = numberOfEntries / 2;
         nautilus::val<uint64_t> medianItemPos1 = 0;
         nautilus::val<uint64_t> medianItemPos2 = 0;
         nautilus::val<bool> medianFound1{false};
         nautilus::val<bool> medianFound2{false};
 
-
+*/
         /// Picking a candidate and counting how many items are smaller or equal to the candidate.
         /// Iterator-based scan: the page lookup is amortized per page-crossing instead of paid per access,
         /// which matters here because the outer/inner pair is O(N^2) over the paged vector.
         const PagedVectorRef pagedVectorRef(BorrowedNautilusBuffer::from(pagedVecBuffer.asArg()), tupleLayout);
         const auto pagedVectorEnd = pagedVectorRef.end();
-        nautilus::val<uint64_t> candidatePos = 0;
+        //nautilus::val<uint64_t> candidatePos = 0;
+/*
         for (auto candidateIt = pagedVectorRef.begin(); candidateIt != pagedVectorEnd; ++candidateIt)
         {
             nautilus::val<int64_t> countLessThan = 0;
@@ -246,7 +247,8 @@ Record MedianAggregationPhysicalFunction::lower(
             const VarVal two = nautilus::val<uint64_t>{2};
             medianValue
                 = (medianValue1.castToType(resultType.type) + medianValue2.castToType(resultType.type)) / two.castToType(resultType.type);
-        }*/
+        }
+*/
         nautilus::val<uint64_t> bestCount = 0;
         nautilus::val<uint64_t> bestPosition = 0;
         nautilus::val<uint64_t> candidatePosition = 0;
@@ -272,7 +274,10 @@ Record MedianAggregationPhysicalFunction::lower(
             }
             candidatePosition++;
         }
-        medianValue = bestPosition.castToType(resultType.type);
+        const auto winningRecord = pagedVectorRef.at(bestPosition);
+        const auto winningValue =
+            inputFunction.execute(winningRecord, pipelineMemoryProvider.arena);
+        medianValue = winningValue.castToType(resultType.type);
     }
 
 
