@@ -34,3 +34,13 @@ if (ENABLE_INFERENCE_TESTS)
 endif ()
 
 add_nes_physical_operator_test(StreamJoinProbePhysicalOperatorTest StreamJoinProbePhysicalOperatorTest.cpp)
+
+if (NES_ADA_SOURCE_DIR)
+    add_nes_physical_operator_test(WindowSPathPipelineTest WindowSPathPipelineTest.cpp)
+    target_link_libraries(WindowSPathPipelineTest nes-runtime nes-nautilus-test-util)
+
+    # A standalone driver, kept out of CTest so correctness tests stay quick.
+    add_executable(WindowSPathBenchmark EXCLUDE_FROM_ALL WindowSPathBenchmark.cpp)
+    target_link_libraries(WindowSPathBenchmark PRIVATE nes-data-types nes-physical-operators nes-runtime nes-nautilus-test-util)
+    target_compile_definitions(WindowSPathBenchmark PRIVATE SPATH_BUILD_TYPE="$<CONFIG>")
+endif ()

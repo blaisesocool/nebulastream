@@ -41,5 +41,18 @@ add_subdirectory(rust/cast-to-unix-timestamp)
 target_link_libraries(nes-physical-operators PRIVATE nes-rust-timestamp-bindings)
 target_link_rust_lib(nes-physical-operators nes_rust_timestamp)
 
+# The research baseline is optional. ADA is supplied by the caller.
+set(NES_ADA_SOURCE_DIR "" CACHE PATH "Directory containing ADA's S-PATH.h")
+if (NES_ADA_SOURCE_DIR)
+    if (NOT EXISTS "${NES_ADA_SOURCE_DIR}/S-PATH.h")
+        message(FATAL_ERROR "Set NES_ADA_SOURCE_DIR to ADA's code/source directory")
+    endif ()
+    add_library(nes-ada-spath STATIC src/AdaSPath.cpp)
+    target_include_directories(nes-ada-spath PRIVATE include)
+    target_include_directories(nes-ada-spath SYSTEM PRIVATE "${NES_ADA_SOURCE_DIR}")
+    target_sources(nes-physical-operators PRIVATE src/WindowSPathPhysicalOperator.cpp)
+    target_link_libraries(nes-physical-operators PRIVATE nes-ada-spath)
+endif ()
+
 add_tests_if_enabled(tests)
 nautilus_inline(nes-physical-operators)
