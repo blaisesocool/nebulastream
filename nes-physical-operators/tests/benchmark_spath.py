@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 from statistics import median
@@ -74,15 +75,21 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--edges", type=int, default=65536)
     parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument("--native-stats", action="store_true", help="Run extra untimed NativeSPathBenchmark diagnostics")
+    parser.add_argument("--dense", action="store_true", help="Use shared dense b graphs and duplicate updates")
     parser.add_argument("--windows", nargs="+", type=int, default=[512, 2048, 8192])
     args = parser.parse_args()
+    os.environ.pop("NES_SPATH_STATS", None)
+    os.environ.pop("NES_SPATH_DENSE", None)
+    if args.dense:
+        os.environ["NES_SPATH_DENSE"] = "1"
     if not 0 < args.edges <= 10000000 or args.repetitions < 1:
         parser.error("Use positive repetitions and 1 to 10000000 measured edges")
     for window in args.windows:
         if not 0 < window <= 65536 or window % 512 or args.edges % window:
             parser.error("Window sizes must be multiples of 512 up to 65536 and divide --edges")
     args.output.mkdir(parents=True, exist_ok=True)
-    if any((args.output / name).exists() for name in ("windows.csv", "trials.csv", "summary.csv", "run.json")):
+    if any((args.output / name).exists() for name in ("windows.csv", "trials.csv", "summary.csv", "run.json", "state.csv")):
         parser.error("Choose a fresh output directory to avoid overwriting a run")
 
     # Vary case order across trials to avoid systematically running large windows last.
@@ -107,13 +114,28 @@ def main():
     write_csv(args.output / "trials.csv", trials)
     write_csv(args.output / "windows.csv", [row for case in cases for row in samples[case]])
     write_csv(args.output / "summary.csv", summary)
+    if args.native_stats:
+        diagnostics = []
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.csv"
+            for w, step in cases:
+                subprocess.run([args.executable.resolve(), str(w), str(step), str(step), Path(tmp) / "extra.csv"],
+                               env={**os.environ, "NES_SPATH_STATS": str(path)}, check=True)
+                with path.open(newline="") as stream:
+                    row, = csv.DictReader(stream)
+                if int(row["window_edges"]) != w or int(row["slide_edges"]) != step:
+                    raise ValueError(f"Unexpected diagnostic window {row}")
+                diagnostics.append(row)
+        write_csv(args.output / "state.csv", diagnostics)
     with args.executable.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                 if line.startswith("model name")), "unknown")
     metadata = dict(build=trials[0]["build"], cpu=cpu, executable_sha256=digest, backend="MLIR",
+                    implementation=args.executable.name, native_stats=args.native_stats,
                     workers=1, batch_edges=128, warmup_windows=4, order_seed=42, query="ab*c",
-                    workload="independent 8-edge components", edges_per_trial=args.edges,
+                    workload="dense 128-edge components" if args.dense else "independent 8-edge components",
+                    edges_per_trial=args.edges,
                     repetitions=args.repetitions, windows=args.windows, overlap_pct=[0, 50, 75])
     (args.output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print("Window    Overlap    Edges/s    Median close ms    P95 close ms    Peak MiB")

@@ -18,6 +18,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -70,6 +71,30 @@ void fill(Testing::TestTupleBufferView& rows, uint64_t offset)
     }
 }
 
+// Eight sources, a complete directed b graph on eight vertices, eight
+// destinations and six rounds of newer a edges. 64 pairs per 128 inputs.
+void fillDense(Testing::TestTupleBufferView& rows, uint64_t offset)
+{
+    static_assert(batchSize == 128);
+    const auto base = static_cast<uint32_t>(offset);
+    for (uint32_t i = 0; i < batchSize; ++i)
+    {
+        const uint64_t time = 2 * (offset + i) + 1;
+        if (i < 8 || i >= 80)
+        {
+            rows.append(base + i % 8, base + 8 + i % 8, uint8_t{'a'}, time);
+        }
+        else if (i < 72)
+        {
+            rows.append(base + 8 + (i - 8) / 8, base + 8 + i % 8, uint8_t{'b'}, time);
+        }
+        else
+        {
+            rows.append(base + 8 + i % 8, base + 16 + i % 8, uint8_t{'c'}, time);
+        }
+    }
+}
+
 void benchmark(uint64_t window, uint64_t slide, uint64_t measuredEdges, const char* path)
 {
     if (window > maxWindow || slide > window || window % batchSize || slide % batchSize || measuredEdges % slide
@@ -80,8 +105,20 @@ void benchmark(uint64_t window, uint64_t slide, uint64_t measuredEdges, const ch
     }
 
     TestContext context;
-    auto stage = createStage(2 * window, 2 * slide, true);
+    const auto generate = std::getenv("NES_SPATH_DENSE") ? fillDense : fill;
+    PathObserver observer;
+#ifdef NES_NATIVE_SPATH
+    PathWindowStats stats{};
+    const auto* diagnostics = std::getenv("NES_SPATH_STATS");
+    if (diagnostics)
+    {
+        observer.window = [&](const PathWindowStats& value) { stats = value; };
+    }
+#endif
+    auto stage = createStage(2 * window, 2 * slide, true, std::move(observer));
+    const auto startedAt = Clock::now();
     stage.start(context);
+    const auto startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - startedAt).count();
     Testing::TestTupleBuffer inputRows(inputSchema());
     Testing::TestTupleBuffer outputRows(outputSchema());
     std::vector<Sample> samples;
@@ -108,7 +145,7 @@ void benchmark(uint64_t window, uint64_t slide, uint64_t measuredEdges, const ch
         {
             auto input = context.allocateTupleBuffer();
             auto rows = inputRows.open(input, context.buffers.get());
-            fill(rows, offset);
+            generate(rows, offset);
             offset += batchSize;
             // Events have odd timestamps. A watermark equal to the even
             // window end does not yet trigger a window in NebulaStream.
@@ -172,6 +209,24 @@ void benchmark(uint64_t window, uint64_t slide, uint64_t measuredEdges, const ch
             << ',' << sample.closeNs << ',' << usage.ru_maxrss << '\n';
     }
     out.close();
+    if (std::getenv("NES_SPATH_REPORT_START"))
+    {
+        std::cout << "stage_start_ns=" << startNs << '\n';
+    }
+#ifdef NES_NATIVE_SPATH
+    // Sample one separate steady-state window. Do not mix instrumented times
+    // into the primary sweep. Startup includes pipeline setup and compilation.
+    if (diagnostics)
+    {
+        std::ofstream details;
+        details.exceptions(std::ios::failbit | std::ios::badbit);
+        details.open(diagnostics);
+        details
+            << "window_edges,slide_edges,start_ns,nodes,improvements,peak_queue,index_probes,scratch_bytes,scratch_pages,sorted_fallback\n"
+            << window << ',' << slide << ',' << startNs << ',' << stats.nodes << ',' << stats.improvements << ',' << stats.peakQueue << ','
+            << stats.indexProbes << ',' << stats.scratchBytes << ',' << stats.scratchPages << ',' << stats.sortedFallback << '\n';
+    }
+#endif
 }
 }
 }

@@ -41,6 +41,8 @@ add_subdirectory(rust/cast-to-unix-timestamp)
 target_link_libraries(nes-physical-operators PRIVATE nes-rust-timestamp-bindings)
 target_link_rust_lib(nes-physical-operators nes_rust_timestamp)
 
+target_sources(nes-physical-operators PRIVATE src/NativeSPathPhysicalOperator.cpp)
+
 # The research baseline is optional. ADA is supplied by the caller.
 set(NES_ADA_SOURCE_DIR "" CACHE PATH "Directory containing ADA's S-PATH.h")
 if (NES_ADA_SOURCE_DIR)

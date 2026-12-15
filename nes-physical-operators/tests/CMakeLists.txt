@@ -35,6 +35,14 @@ endif ()
 
 add_nes_physical_operator_test(StreamJoinProbePhysicalOperatorTest StreamJoinProbePhysicalOperatorTest.cpp)
 
+add_nes_physical_operator_test(NativeSPathPipelineTest WindowSPathPipelineTest.cpp)
+target_compile_definitions(NativeSPathPipelineTest PRIVATE NES_NATIVE_SPATH)
+target_link_libraries(NativeSPathPipelineTest nes-runtime nes-nautilus-test-util)
+
+add_executable(NativeSPathBenchmark EXCLUDE_FROM_ALL WindowSPathBenchmark.cpp)
+target_link_libraries(NativeSPathBenchmark PRIVATE nes-data-types nes-physical-operators nes-runtime nes-nautilus-test-util)
+target_compile_definitions(NativeSPathBenchmark PRIVATE NES_NATIVE_SPATH SPATH_BUILD_TYPE="$<CONFIG>")
+
 if (NES_ADA_SOURCE_DIR)
     add_nes_physical_operator_test(WindowSPathPipelineTest WindowSPathPipelineTest.cpp)
     target_link_libraries(WindowSPathPipelineTest nes-runtime nes-nautilus-test-util)

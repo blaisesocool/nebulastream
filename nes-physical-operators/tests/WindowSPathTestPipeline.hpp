@@ -14,10 +14,15 @@
 
 #pragma once
 
-#include <WindowSPathPhysicalOperator.hpp>
+#include <AdaSPath.hpp>
+#include <NativeSPathPhysicalOperator.hpp>
+#ifndef NES_NATIVE_SPATH
+    #include <WindowSPathPhysicalOperator.hpp>
+#endif
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -103,7 +108,8 @@ struct TestContext final : PipelineExecutionContext
     void repeatTask(const TupleBuffer&, std::chrono::milliseconds) override { throw std::logic_error("Unexpected repeated task"); }
 };
 
-inline CompiledExecutablePipelineStage createStage(uint64_t size, uint64_t slide, bool compiled)
+static CompiledExecutablePipelineStage
+createStage(uint64_t size, uint64_t slide, bool compiled, PathObserver observer = {}, PathDFA dfa = {})
 {
     const OperatorHandlerId pathId(1);
     const OperatorHandlerId emitId(2);
@@ -117,16 +123,29 @@ inline CompiledExecutablePipelineStage createStage(uint64_t size, uint64_t slide
         inputFields.push_back(item.getFullyQualifiedName());
     }
     ScanPhysicalOperator scan(inputLayout, inputFields);
+    std::unordered_map<OperatorHandlerId, std::shared_ptr<OperatorHandler>> handlers;
+#ifdef NES_NATIVE_SPATH
+    NativeSPathPhysicalOperator spath(pathId, std::move(dfa));
+    handlers[pathId] = std::make_shared<NativeSPathHandler>(size, slide, std::move(observer));
+#else
+    static_cast<void>(observer);
+    static_cast<void>(dfa);
     WindowSPathPhysicalOperator spath(pathId);
+    handlers[pathId] = std::make_shared<WindowSPathHandler>(size, slide);
+#endif
     spath.setChild(PhysicalOperator(EmitPhysicalOperator(emitId, outputLayout)));
     scan.setChild(PhysicalOperator(spath));
 
-    std::unordered_map<OperatorHandlerId, std::shared_ptr<OperatorHandler>> handlers;
-    handlers[pathId] = std::make_shared<WindowSPathHandler>(size, slide);
     handlers[emitId] = std::make_shared<EmitOperatorHandler>();
     nautilus::engine::Options options;
     options.setOption("engine.Compilation", compiled);
     options.setOption("engine.backend", std::string("mlir"));
+    if (compiled && std::getenv("NES_SPATH_DUMP"))
+    {
+        options.setOption("dump.after_tracing", true);
+        options.setOption("dump.after_mlir_generation", true);
+        options.setOption("dump.console", true);
+    }
     return CompiledExecutablePipelineStage(std::make_shared<Pipeline>(PhysicalOperator(scan)), handlers, options);
 }
 }

@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
+#include <random>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -38,7 +40,6 @@ struct Batch
     uint64_t watermark;
     std::vector<Row> expected;
 };
-}
 
 // GoogleTest runs every TEST_P below twice: interpreted, then compiled.
 class WindowSPathPipelineTest : public Testing::BaseUnitTest, public testing::WithParamInterface<bool>
@@ -46,10 +47,10 @@ class WindowSPathPipelineTest : public Testing::BaseUnitTest, public testing::Wi
 public:
     static void SetUpTestSuite() { Logger::setupLogging("WindowSPathPipelineTest.log", LogLevel::LOG_WARNING); }
 
-    void check(uint64_t size, uint64_t slide, const std::vector<Batch>& batches)
+    void check(uint64_t size, uint64_t slide, const std::vector<Batch>& batches, PathObserver observer = {}, PathDFA dfa = {})
     {
         TestContext context;
-        auto stage = createStage(size, slide, GetParam());
+        auto stage = createStage(size, slide, GetParam(), std::move(observer), std::move(dfa));
         stage.start(context);
 
         uint64_t sequence = 0;
@@ -92,10 +93,18 @@ public:
             EXPECT_EQ(actual, expected);
         }
         stage.stop(context);
+        EXPECT_EQ(context.buffers->getNumOfUnpooledBuffers(), 0);
     }
 };
 
-TEST_P(WindowSPathPipelineTest, TumblingDoesNotBridgeBoundaries)
+#ifdef NES_NATIVE_SPATH
+using NativeSPathPipelineTest = WindowSPathPipelineTest;
+    #define SPATH_CASE(name) TEST_P(NativeSPathPipelineTest, name)
+#else
+    #define SPATH_CASE(name) TEST_P(WindowSPathPipelineTest, name)
+#endif
+
+SPATH_CASE(TumblingDoesNotBridgeBoundaries)
 {
     check(
         10,
@@ -109,7 +118,7 @@ TEST_P(WindowSPathPipelineTest, TumblingDoesNotBridgeBoundaries)
         });
 }
 
-TEST_P(WindowSPathPipelineTest, OverlapRepeatsFullResultsThenExpires)
+SPATH_CASE(OverlapRepeatsFullResultsThenExpires)
 {
     check(
         10,
@@ -121,7 +130,7 @@ TEST_P(WindowSPathPipelineTest, OverlapRepeatsFullResultsThenExpires)
         });
 }
 
-TEST_P(WindowSPathPipelineTest, OneWatermarkClosesMultipleWindows)
+SPATH_CASE(OneWatermarkClosesMultipleWindows)
 {
     check(
         10,
@@ -132,7 +141,7 @@ TEST_P(WindowSPathPipelineTest, OneWatermarkClosesMultipleWindows)
         });
 }
 
-TEST_P(WindowSPathPipelineTest, ReverseArrivalCycleDuplicatesAndTwoSources)
+SPATH_CASE(ReverseArrivalCycleDuplicatesAndTwoSources)
 {
     check(
         10,
@@ -151,7 +160,7 @@ TEST_P(WindowSPathPipelineTest, ReverseArrivalCycleDuplicatesAndTwoSources)
         });
 }
 
-TEST_P(WindowSPathPipelineTest, CombinesSlicesAtEpochMilliseconds)
+SPATH_CASE(CombinesSlicesAtEpochMilliseconds)
 {
     constexpr uint64_t base = 1700000000000;
     check(
@@ -163,7 +172,7 @@ TEST_P(WindowSPathPipelineTest, CombinesSlicesAtEpochMilliseconds)
         });
 }
 
-TEST_P(WindowSPathPipelineTest, OneWindowSpansSeveralOutputBuffers)
+SPATH_CASE(OneWindowSpansSeveralOutputBuffers)
 {
     Batch batch{{}, Timestamp::INFINITE_VALUE, {}};
     for (uint32_t i = 1; i <= 20; ++i)
@@ -178,9 +187,249 @@ TEST_P(WindowSPathPipelineTest, OneWindowSpansSeveralOutputBuffers)
     check(10, 10, {batch});
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    Modes,
-    WindowSPathPipelineTest,
-    testing::Values(false, true),
-    [](const testing::TestParamInfo<bool>& info) { return info.param ? "Compiled" : "Interpreted"; });
+SPATH_CASE(UnorderedTiesTimestampZeroAndSelfPair)
+{
+    check(
+        20,
+        10,
+        {{{{0, 7, 'c', 13}, {7, 0, 'a', 13}, {7, 0, 'a', 0}, {0, 0, 'b', 0}, {0, 7, 'c', 0}}, 21, {{0, 20, 7, 7}}},
+         {{}, Timestamp::INFINITE_VALUE, {{10, 30, 7, 7}}}});
+}
+
+SPATH_CASE(RandomWindowsAgreeWithIndependentClosure)
+{
+    // Independent ab*c oracle. Boolean transitive closure over b edges
+    // followed by a join with the a and c endpoints. Includes duplicates,
+    // cycles, ties and timestamps arriving out of order.
+    constexpr uint32_t n = 9;
+    std::mt19937 rng(4381);
+    std::vector<Batch> batches;
+    for (uint64_t t = 0; t < 2000; t += 100)
+    {
+        auto& batch = batches.emplace_back();
+        bool a[n][n]{}, b[n][n]{}, c[n][n]{};
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            b[i][i] = true;
+        }
+        for (uint32_t i = 0; i < 72; ++i)
+        {
+            const auto u = static_cast<uint32_t>(rng() % n);
+            const auto v = static_cast<uint32_t>(rng() % n);
+            const auto label = static_cast<uint8_t>("abcx"[rng() % 4]);
+            batch.edges.push_back({u, v, label, t + rng() % 40});
+            if (label == 'a')
+            {
+                a[u][v] = true;
+            }
+            if (label == 'b')
+            {
+                b[u][v] = true;
+            }
+            if (label == 'c')
+            {
+                c[u][v] = true;
+            }
+        }
+        for (uint32_t k = 0; k < n; ++k)
+        {
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                for (uint32_t j = 0; j < n; ++j)
+                {
+                    b[i][j] = b[i][j] || (b[i][k] && b[k][j]);
+                }
+            }
+        }
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            for (uint32_t j = 0; j < n; ++j)
+            {
+                bool match = false;
+                for (uint32_t x = 0; x < n; ++x)
+                {
+                    for (uint32_t y = 0; y < n; ++y)
+                    {
+                        match = match || (a[i][x] && b[x][y] && c[y][j]);
+                    }
+                }
+                if (match)
+                {
+                    batch.expected.emplace_back(t, t + 50, i, j);
+                }
+            }
+        }
+        batch.watermark = t + 51;
+    }
+    check(50, 50, batches);
+}
+
+#ifdef NES_NATIVE_SPATH
+SPATH_CASE(DisorderAtPageBoundaryDoesNotCorruptFollowingWindow)
+{
+    // Both pages are internally ordered. Only the boundary goes backwards.
+    // The following sorted window must use a fresh cursor and fresh indexes.
+    constexpr uint32_t high = UINT32_MAX;
+    std::vector<Batch> batches(3);
+    for (uint64_t t = 10; t < 138; ++t)
+    {
+        batches[0].edges.push_back({high, 0, 'a', t});
+    }
+    batches[1] = {{{high, 0, 'a', 1}, {0, high, 'c', 160}}, 201, {{0, 200, high, high}}};
+    batches[2] = {{{1, 0, 'a', 201}, {0, 1, 'c', 202}}, 401, {{200, 400, 1, 1}}};
+    std::vector<PathWindowStats> windows;
+    std::vector<uint64_t> scores;
+    PathObserver observer{
+        [&](uint64_t, const PathNode& n)
+        {
+            if (n.state == 2)
+            {
+                scores.push_back(n.time);
+            }
+        },
+        [&](const PathWindowStats& value) { windows.push_back(value); }};
+    check(200, 200, batches, observer);
+    ASSERT_EQ(windows.size(), 2);
+    EXPECT_TRUE(windows[0].sortedFallback);
+    EXPECT_FALSE(windows[1].sortedFallback);
+    EXPECT_EQ(scores, (std::vector<uint64_t>{137, 201}));
+    EXPECT_LT(windows[1].scratchBytes, windows[0].scratchBytes);
+}
+
+SPATH_CASE(SharedSlicesKeepDuplicateVersionsIndependent)
+{
+    std::vector<uint64_t> scores;
+    PathObserver observer;
+    observer.node = [&](uint64_t, const PathNode& n)
+    {
+        if (n.state == 2)
+        {
+            scores.push_back(n.time);
+        }
+    };
+    check(
+        10,
+        5,
+        {{{{1, 2, 'a', 5}, {2, 3, 'c', 8}, {1, 2, 'a', 11}, {2, 3, 'c', 12}}, 21, {{0, 10, 1, 3}, {5, 15, 1, 3}, {10, 20, 1, 3}}}},
+        observer);
+    EXPECT_EQ(scores, (std::vector<uint64_t>{5, 11, 11}));
+}
+
+SPATH_CASE(MembershipChainsCanExceedTheBucketCount)
+{
+    // Only 96 edges yield 2,400 nodes. This stresses collision links,
+    // reverse-list head changes and many page-directory reallocations.
+    Batch batch{{}, 201, {}};
+    for (uint32_t i = 0; i < 48; ++i)
+    {
+        batch.edges.push_back({i, 100, 'a', i});
+        batch.edges.push_back({100, i + 200, 'c', i + 48});
+        for (uint32_t j = 0; j < 48; ++j)
+        {
+            batch.expected.emplace_back(0, 200, i, 200 + j);
+        }
+    }
+    PathWindowStats stats{};
+    check(200, 200, {batch}, {{}, [&](const PathWindowStats& value) { stats = value; }});
+    EXPECT_EQ(stats.nodes, 2400);
+    EXPECT_EQ(stats.peakQueue, 1);
+}
+
+SPATH_CASE(ImprovesParentAndPropagatesToExistingDescendants)
+{
+    std::vector<PathNode> nodes(1);
+    PathWindowStats stats{};
+    PathObserver observer{
+        [&](uint64_t id, const PathNode& n)
+        {
+            EXPECT_EQ(id, nodes.size());
+            nodes.push_back(n);
+        },
+        [&](const PathWindowStats& value) { stats = value; }};
+    check(
+        100,
+        100,
+        {{{{4, 5, 'c', 30},
+           {1, 2, 'a', 0},
+           {2, 4, 'b', 10},
+           {1, 3, 'a', 12},
+           {3, 4, 'b', 35},
+           {1, 3, 'a', 40},
+           {1, 3, 'a', 40},
+           {8, 3, 'a', 42}},
+          101,
+          {{0, 100, 1, 5}, {0, 100, 8, 5}}}},
+        observer);
+    ASSERT_TRUE(stats.sortedFallback);
+    EXPECT_EQ(stats.nodes, 9);
+    // At 35, vertices 4 and 5 improve from 0 to 12. At 40, vertices 3,
+    // 4 and 5 improve again. The tied duplicate must change nothing.
+    EXPECT_EQ(stats.improvements, 5);
+    EXPECT_GT(stats.scratchBytes, 0);
+    EXPECT_GT(stats.scratchPages, 0);
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> last;
+    for (uint64_t id = 1; id < nodes.size(); ++id)
+    {
+        const auto& n = nodes[id];
+        auto& previous = last[{n.vertex, n.state}];
+        EXPECT_EQ(n.nextInReverseIndex, previous);
+        previous = id;
+        if (n.state == 0)
+        {
+            EXPECT_EQ(n.parent, 0);
+            EXPECT_EQ(n.root, n.vertex);
+            continue;
+        }
+        ASSERT_GT(n.parent, 0);
+        ASSERT_LT(n.parent, nodes.size());
+        const auto& parent = nodes[n.parent];
+        EXPECT_EQ(n.root, parent.root);
+        EXPECT_EQ(n.time, std::min(n.edgeTime, parent.time));
+        if (n.vertex == 4)
+        {
+            EXPECT_EQ(parent.vertex, 3);
+            EXPECT_EQ(n.time, 35);
+        }
+        if (n.vertex == 5)
+        {
+            EXPECT_EQ(n.time, 30);
+        }
+    }
+}
+
+SPATH_CASE(ExpansionHeapAndNodesCrossPages)
+{
+    std::vector<Batch> batches(4);
+    for (uint32_t i = 0; i < 160; ++i)
+    {
+        batches[i / 80].edges.push_back({2, i + 10, 'b', i});
+        batches[2 + i / 80].edges.push_back({i + 10, 500, 'c', i + 160});
+    }
+    batches.back().edges.push_back({1, 2, 'a', 400});
+    batches.back().watermark = 501;
+    batches.back().expected.emplace_back(0, 500, 1, 500);
+    PathWindowStats stats{};
+    check(500, 500, batches, {{}, [&](const PathWindowStats& value) { stats = value; }});
+    EXPECT_EQ(stats.peakQueue, 160);
+    EXPECT_EQ(stats.nodes, 163);
+    EXPECT_FALSE(stats.sortedFallback);
+}
+
+SPATH_CASE(DifferentDfaWithRepeatedLabel)
+{
+    check(10, 10, {{{{2, 3, 'x', 1}, {1, 2, 'x', 2}}, 11, {{0, 10, 1, 3}}}}, {}, {3, 2, {{0, 'x', 1}, {1, 'x', 2}}});
+}
+#endif
+
+std::string engineName(const testing::TestParamInfo<bool>& info)
+{
+    return info.param ? "Compiled" : "Interpreted";
+}
+#ifdef NES_NATIVE_SPATH
+INSTANTIATE_TEST_SUITE_P(Modes, NativeSPathPipelineTest, testing::Values(false, true), engineName);
+#else
+INSTANTIATE_TEST_SUITE_P(Modes, WindowSPathPipelineTest, testing::Values(false, true), engineName);
+#endif
+#undef SPATH_CASE
+}
 }
